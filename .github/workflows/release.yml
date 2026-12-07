@@ -1,0 +1,507 @@
+name: Release
+
+# Builds the Windows release artifacts and attaches them to the GitHub release:
+#   - SecurepointSSLVPN-<version>-portable.zip
+#   - SecurepointSSLVPN-<version>-installer.msi  (WiX Toolset)
+#   - SecurepointSSLVPN-<version>-setup.exe      (Inno Setup)
+#
+# workflow_dispatch is a dry run: the dispatched ref is built and the "tag"
+# input is only used as the version label. Nothing is uploaded to a release.
+# See installer/README.md for details.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag used as label for the dry run (e.g. v2.1.0). Nothing is uploaded to a release."
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  PRODUCT_FILE_NAME: SecurepointSSLVPN
+
+  # Toolchain
+  QT_VERSION: "5.15.2"
+  QT_ARCH: win32_msvc2019
+  # MSVC v142 (Visual Studio 2019) toolset. Used if the runner image has it,
+  # otherwise the image default (ABI compatible with the msvc2019 Qt build).
+  MSVC_PREFERRED_TOOLSET: "14.29"
+  WIX_VERSION: "5.0.2"
+  # Only installed if the runner image does not ship Inno Setup 6.
+  INNO_SETUP_VERSION: "6.7.0"
+
+  # Third-party binaries (pinned, SHA256 verified)
+  OPENVPN_VERSION: "2.6.23"
+  OPENVPN_BUILD: I002
+  OPENVPN_X64_SHA256: 31809e97debe44c12be06ed892c2a43e55b67b31cb852827b7ec8f2d6c0b8dc6
+  OPENVPN_X86_SHA256: bbf4c4b76f6255ccb2fbec0203fe72e6c6269dfb7cb075436da69faff90c6101
+  TAP_WINDOWS_VERSION: "9.27.0"
+  TAP_WINDOWS_SHA256: 36e2609b7ceefedcb978ce5c48caf9e0e5af83423717c4e2e3c1d7ebca8f62a5
+  # Runtime for Qt 5.15 QSslSocket (Qt 5.15 needs OpenSSL 1.1.x, x86 build)
+  QT_OPENSSL_VERSION: "1.1.1w"
+  QT_OPENSSL_SHA256: 1870b15bf6749e65ffbbadf52cdff3ee0e9f02943550bf4395574bb432af3eb8
+
+  # Code signing
+  TIMESTAMP_URL: http://timestamp.digicert.com
+
+jobs:
+  build:
+    name: Build Windows release
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Resolve tag and version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EVENT_NAME -eq 'release') {
+            $tag = $env:RELEASE_TAG
+            $dryRun = 'false'
+          } else {
+            $tag = $env:INPUT_TAG
+            $dryRun = 'true'
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw 'No tag given.' }
+          $tag = $tag.Trim()
+
+          # Strip a leading "v"; the full string is used in file names.
+          $version = $tag -replace '^[vV]', ''
+          # MSI/Inno/VERSIONINFO need a purely numeric version (drop e.g. "-rc1").
+          $numeric = ($version -split '[-+]')[0]
+          if ($numeric -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+            throw "Tag '$tag' does not contain a numeric version (expected e.g. v2.1.0)."
+          }
+          if ($version -notmatch '^[0-9A-Za-z.+-]+$') {
+            throw "Tag '$tag' contains characters that are not allowed in file names."
+          }
+
+          "tag=$tag"                 >> $env:GITHUB_OUTPUT
+          "version=$version"         >> $env:GITHUB_OUTPUT
+          "numeric_version=$numeric" >> $env:GITHUB_OUTPUT
+          "dry_run=$dryRun"          >> $env:GITHUB_OUTPUT
+          Write-Host "Tag: $tag, version: $version, numeric version: $numeric, dry run: $dryRun"
+
+      - name: Check signing secrets
+        env:
+          SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          $missing = @()
+          if ([string]::IsNullOrEmpty($env:SIGNING_CERT_PFX))      { $missing += 'SIGNING_CERT_PFX' }
+          if ([string]::IsNullOrEmpty($env:SIGNING_CERT_PASSWORD)) { $missing += 'SIGNING_CERT_PASSWORD' }
+          if ($missing.Count -gt 0) {
+            Write-Host "::error title=Missing signing secrets::Repository secret(s) not set: $($missing -join ', '). Client and service must be signed with the same certificate, see installer/README.md."
+            exit 1
+          }
+          Write-Host 'Signing secrets are present.'
+
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Select MSVC toolset
+        id: toolset
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $tools = Join-Path $vsPath 'VC\Tools\MSVC'
+          $match = Get-ChildItem $tools -Directory -Filter "$env:MSVC_PREFERRED_TOOLSET*" -ErrorAction SilentlyContinue
+          if ($match) {
+            Write-Host "Using MSVC toolset $env:MSVC_PREFERRED_TOOLSET ($($match[0].Name))"
+            "toolset=$env:MSVC_PREFERRED_TOOLSET" >> $env:GITHUB_OUTPUT
+          } else {
+            $available = (Get-ChildItem $tools -Directory | Select-Object -ExpandProperty Name) -join ', '
+            Write-Host "::warning::MSVC toolset $env:MSVC_PREFERRED_TOOLSET not found (available: $available). Using the image default."
+            "toolset=" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Set up MSVC (x86)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+          toolset: ${{ steps.toolset.outputs.toolset }}
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4.5.0
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: windows
+          target: desktop
+          arch: ${{ env.QT_ARCH }}
+          cache: true
+
+      - name: Download and verify third-party binaries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dl = Join-Path $env:RUNNER_TEMP 'downloads'
+          $tp = Join-Path $env:RUNNER_TEMP 'thirdparty'
+          New-Item -ItemType Directory -Force $dl, $tp | Out-Null
+
+          function Get-VerifiedFile([string]$Url, [string]$OutFile, [string]$Sha256) {
+            Write-Host "Downloading $Url"
+            Invoke-WebRequest -Uri $Url -OutFile $OutFile -MaximumRetryCount 3 -RetryIntervalSec 10
+            $actual = (Get-FileHash -Path $OutFile -Algorithm SHA256).Hash
+            if ($actual -ine $Sha256) {
+              throw "SHA256 mismatch for ${Url}: expected $Sha256, got $actual"
+            }
+            Write-Host "SHA256 OK: $actual"
+          }
+
+          function Expand-Msi([string]$Msi, [string]$Target) {
+            New-Item -ItemType Directory -Force $Target | Out-Null
+            $p = Start-Process msiexec.exe -Wait -PassThru -NoNewWindow `
+                   -ArgumentList '/a', "`"$Msi`"", '/qn', "TARGETDIR=`"$Target`""
+            if ($p.ExitCode -ne 0) { throw "Administrative extraction of $Msi failed ($($p.ExitCode))." }
+          }
+
+          $ovpnBase = "https://build.openvpn.net/downloads/releases/OpenVPN-$($env:OPENVPN_VERSION)-$($env:OPENVPN_BUILD)"
+          $ovpn = @{
+            x64 = @{ Url = "$ovpnBase-amd64.msi"; Sha = $env:OPENVPN_X64_SHA256; Tap = 'amd64' }
+            x86 = @{ Url = "$ovpnBase-x86.msi";   Sha = $env:OPENVPN_X86_SHA256; Tap = 'i386' }
+          }
+
+          # tap-windows6 (driver + devcon.exe, which the service calls tapinstall.exe)
+          $tapZip = Join-Path $dl 'tap-windows6.zip'
+          Get-VerifiedFile "https://github.com/OpenVPN/tap-windows6/releases/download/$($env:TAP_WINDOWS_VERSION)/dist.win10.zip" $tapZip $env:TAP_WINDOWS_SHA256
+          Expand-Archive $tapZip -DestinationPath (Join-Path $dl 'tap') -Force
+          $tapRoot = Join-Path $dl 'tap\dist.win10'
+
+          foreach ($arch in $ovpn.Keys) {
+            $msi = Join-Path $dl "openvpn-$arch.msi"
+            Get-VerifiedFile $ovpn[$arch].Url $msi $ovpn[$arch].Sha
+            $extract = Join-Path $dl "openvpn-$arch"
+            Expand-Msi $msi $extract
+            $exe = Get-ChildItem $extract -Recurse -Filter openvpn.exe | Select-Object -First 1
+            if (-not $exe) { throw "openvpn.exe not found in $msi" }
+
+            # Layout: <bin>/openvpn.exe + DLLs, tapinstall.exe, driver/, driver/win10/
+            $bin = Join-Path $tp "bin-$arch"
+            New-Item -ItemType Directory -Force $bin | Out-Null
+            Copy-Item $exe.FullName $bin
+            $dlls = @('vcruntime140.dll', 'libcrypto-3*.dll', 'libssl-3*.dll', 'libpkcs11-helper-1.dll')
+            foreach ($pattern in $dlls) {
+              $found = Get-ChildItem $exe.DirectoryName -Filter $pattern
+              if (-not $found) { throw "$pattern not found next to openvpn.exe ($arch)" }
+              $found | Copy-Item -Destination $bin
+            }
+
+            $tapSrc = Join-Path $tapRoot $ovpn[$arch].Tap
+            Copy-Item (Join-Path $tapSrc 'devcon.exe') (Join-Path $bin 'tapinstall.exe')
+            # Windows 10/11 driver in both locations: service mode always uses
+            # driver/OemVista.inf, portable mode uses driver/win10 on Windows 10+.
+            foreach ($drv in @('driver', 'driver\win10')) {
+              $d = Join-Path $bin $drv
+              New-Item -ItemType Directory -Force $d | Out-Null
+              Copy-Item (Join-Path $tapSrc 'OemVista.inf'), (Join-Path $tapSrc 'tap0901.sys'), (Join-Path $tapSrc 'tap0901.cat') $d
+            }
+          }
+
+          # OpenSSL 1.1 (x86) for QSslSocket in the Qt 5.15 executables
+          $sslZip = Join-Path $dl 'openssl.zip'
+          Get-VerifiedFile "https://download.firedaemon.com/FireDaemon-OpenSSL/openssl-$($env:QT_OPENSSL_VERSION).zip" $sslZip $env:QT_OPENSSL_SHA256
+          Expand-Archive $sslZip -DestinationPath (Join-Path $dl 'openssl') -Force
+          $sslBin = Get-ChildItem (Join-Path $dl 'openssl') -Recurse -Filter 'libcrypto-1_1.dll' | Select-Object -First 1
+          if (-not $sslBin) { throw 'libcrypto-1_1.dll (x86) not found in the OpenSSL archive.' }
+          $qtSsl = Join-Path $tp 'qt-openssl'
+          New-Item -ItemType Directory -Force $qtSsl | Out-Null
+          Copy-Item (Join-Path $sslBin.DirectoryName 'libcrypto-1_1.dll'), (Join-Path $sslBin.DirectoryName 'libssl-1_1.dll') $qtSsl
+
+          Get-ChildItem $tp -Recurse -File | ForEach-Object { $_.FullName.Substring($tp.Length + 1) }
+
+      - name: Build
+        env:
+          NUMERIC_VERSION: ${{ steps.version.outputs.numeric_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE
+          $buildRoot = Join-Path $env:RUNNER_TEMP 'build'
+          $outBin = Join-Path $env:RUNNER_TEMP 'binaries'
+          New-Item -ItemType Directory -Force $outBin | Out-Null
+
+          function Invoke-QmakeBuild([string]$Name, [string]$Pro, [string]$Target, [string[]]$ExtraArgs) {
+            $dir = Join-Path $buildRoot $Name
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Push-Location $dir
+            try {
+              Write-Host "::group::qmake $Name"
+              & qmake 'CONFIG-=debug_and_release' 'CONFIG+=release' "VERSION=$env:NUMERIC_VERSION" @ExtraArgs $Pro
+              if ($LASTEXITCODE -ne 0) { throw "qmake failed for $Name" }
+              Write-Host '::endgroup::'
+              Write-Host "::group::nmake $Name"
+              & nmake /nologo
+              if ($LASTEXITCODE -ne 0) { throw "nmake failed for $Name" }
+              Write-Host '::endgroup::'
+            } finally {
+              Pop-Location
+            }
+            $exe = @(Get-ChildItem $dir -Recurse -Filter "$Target.exe")
+            if ($exe.Count -ne 1) { throw "Expected exactly one $Target.exe in $dir, found $($exe.Count)" }
+            $dest = Join-Path $outBin $Name
+            New-Item -ItemType Directory -Force $dest | Out-Null
+            Copy-Item $exe[0].FullName $dest
+          }
+
+          Invoke-QmakeBuild 'checksum'        (Join-Path $root 'checksum\checksum.pro')      'checksum'        @()
+          Invoke-QmakeBuild 'service'         (Join-Path $root 'service\SSLVpnService.pro')  'SPSSLVpnService' @()
+          # Service variant: DEFINES from SSLVpnClient.pro as they are (no _PORTABLE).
+          Invoke-QmakeBuild 'client-service'  (Join-Path $root 'client\SSLVpnClient.pro')    'SSLVpnClient'    @()
+          # Portable variant: same define set as the commented "_PORTABLE" line in the .pro.
+          Invoke-QmakeBuild 'client-portable' (Join-Path $root 'client\SSLVpnClient.pro')    'SSLVpnClient'    @('DEFINES+=_PORTABLE PORTABLE')
+
+          Get-ChildItem $outBin -Recurse -File | ForEach-Object { $_.FullName }
+
+      - name: Import signing certificate
+        env:
+          SIGNING_CERT_PFX: ${{ secrets.SIGNING_CERT_PFX }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          $certs = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:SIGNING_CERT_PFX))
+            $flags = [Security.Cryptography.X509Certificates.X509KeyStorageFlags]'UserKeySet, PersistKeySet'
+            $certs.Import($pfxPath, $env:SIGNING_CERT_PASSWORD, $flags)
+          } catch {
+            Write-Host '::error title=Signing certificate::Could not read SIGNING_CERT_PFX. Check that it is the base64 encoded PFX and that SIGNING_CERT_PASSWORD matches.'
+            throw
+          } finally {
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+          $cert = $certs | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+          if (-not $cert) { throw 'The PFX does not contain a certificate with a private key.' }
+          Write-Host "Signing certificate: $($cert.Subject) ($($cert.Thumbprint)), valid until $($cert.NotAfter)"
+
+          # Signing certificate into CurrentUser\My, chain certificates into CurrentUser\CA.
+          $my = [Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser')
+          $ca = [Security.Cryptography.X509Certificates.X509Store]::new('CA', 'CurrentUser')
+          $my.Open('ReadWrite'); $ca.Open('ReadWrite')
+          foreach ($c in $certs) { if ($c.HasPrivateKey) { $my.Add($c) } else { $ca.Add($c) } }
+          $my.Close(); $ca.Close()
+
+          # Thumbprints of every imported certificate, removed again in the cleanup step.
+          "SIGNING_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+          "SIGNING_IMPORTED=$((@($certs | ForEach-Object Thumbprint) | Sort-Object -Unique) -join ',')" >> $env:GITHUB_ENV
+
+          $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $signtool) {
+            $signtool = Get-ChildItem (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin') -Recurse -Filter signtool.exe |
+              Where-Object { $_.DirectoryName -like '*\x64' } | Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $signtool) { throw 'signtool.exe not found.' }
+          Write-Host "signtool: $signtool"
+          "SIGNTOOL=$signtool" >> $env:GITHUB_ENV
+
+      - name: Sign executables
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'binaries') -Recurse -Filter *.exe | Select-Object -ExpandProperty FullName)
+          if ($files.Count -ne 4) { throw "Expected 4 executables to sign, found $($files.Count)." }
+
+          foreach ($file in $files) {
+            $signed = $false
+            for ($i = 1; $i -le 3 -and -not $signed; $i++) {
+              & $env:SIGNTOOL sign /sha1 $env:SIGNING_THUMBPRINT /s My /fd SHA256 /tr $env:TIMESTAMP_URL /td SHA256 /d 'Securepoint SSL VPN' $file
+              if ($LASTEXITCODE -eq 0) { $signed = $true } else { Start-Sleep -Seconds (10 * $i) }
+            }
+            if (-not $signed) { throw "Signing failed: $file" }
+            $sig = Get-AuthenticodeSignature $file
+            if ($sig.SignerCertificate.Thumbprint -ne $env:SIGNING_THUMBPRINT) { throw "Unexpected signer on $file" }
+          }
+
+      - name: Stage files
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bins = Join-Path $env:RUNNER_TEMP 'binaries'
+          $tp = Join-Path $env:RUNNER_TEMP 'thirdparty'
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'stage'
+
+          $crtDir = Get-ChildItem (Join-Path $env:VCToolsRedistDir 'x86') -Directory -Filter 'Microsoft.VC*.CRT' |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $crtDir) { throw "MSVC x86 runtime not found under $env:VCToolsRedistDir" }
+          Write-Host "C++ runtime: $($crtDir.FullName)"
+
+          function New-AppStage([string]$Dir, [string]$ClientBuild) {
+            New-Item -ItemType Directory -Force $Dir | Out-Null
+            Copy-Item (Join-Path $bins "$ClientBuild\SSLVpnClient.exe"), `
+                      (Join-Path $bins 'service\SPSSLVpnService.exe'), `
+                      (Join-Path $bins 'checksum\checksum.exe') $Dir
+            foreach ($exe in 'SSLVpnClient.exe', 'SPSSLVpnService.exe', 'checksum.exe') {
+              & windeployqt --release --no-compiler-runtime --no-translations --no-opengl-sw --dir $Dir (Join-Path $Dir $exe)
+              if ($LASTEXITCODE -ne 0) { throw "windeployqt failed for $exe" }
+            }
+            Copy-Item (Join-Path $crtDir.FullName '*.dll') $Dir
+            Copy-Item (Join-Path $tp 'qt-openssl\*.dll') $Dir
+          }
+
+          # Service variant (MSI / setup.exe): bin/ holds the x64 OpenVPN and TAP tools.
+          $service = Join-Path $stageRoot 'service'
+          New-AppStage $service 'client-service'
+          Copy-Item (Join-Path $tp 'bin-x64') (Join-Path $service 'bin') -Recurse
+
+          # Portable variant: bin/x32 and bin/x64.
+          $portable = Join-Path $stageRoot "$($env:PRODUCT_FILE_NAME)-portable"
+          New-AppStage $portable 'client-portable'
+          New-Item -ItemType Directory -Force (Join-Path $portable 'bin') | Out-Null
+          Copy-Item (Join-Path $tp 'bin-x86') (Join-Path $portable 'bin\x32') -Recurse
+          Copy-Item (Join-Path $tp 'bin-x64') (Join-Path $portable 'bin\x64') -Recurse
+
+          foreach ($d in $service, $portable) {
+            Write-Host "::group::$d"
+            Get-ChildItem $d -Recurse -File | ForEach-Object { $_.FullName.Substring($d.Length + 1) }
+            Write-Host '::endgroup::'
+          }
+
+      - name: Install WiX Toolset
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'Installing WiX failed.' }
+          $tools = Join-Path $env:USERPROFILE '.dotnet\tools'
+          $tools >> $env:GITHUB_PATH
+          & (Join-Path $tools 'wix.exe') extension add -g "WixToolset.Util.wixext/$env:WIX_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'Installing the WiX Util extension failed.' }
+
+      - name: Locate Inno Setup
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            Write-Host "Inno Setup not preinstalled, installing $env:INNO_SETUP_VERSION via Chocolatey"
+            choco install innosetup --version $env:INNO_SETUP_VERSION -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Installing Inno Setup failed.' }
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          NUMERIC_VERSION: ${{ steps.version.outputs.numeric_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'stage'
+          $service = Join-Path $stageRoot 'service'
+          $out = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $base = "$($env:PRODUCT_FILE_NAME)-$($env:VERSION)"
+
+          # Portable zip (top-level folder inside the archive)
+          $portableDir = Join-Path $stageRoot "$($env:PRODUCT_FILE_NAME)-portable"
+          $portableNamed = Join-Path $stageRoot "$base-portable"
+          Rename-Item $portableDir -NewName "$base-portable"
+          Compress-Archive -Path $portableNamed -DestinationPath (Join-Path $out "$base-portable.zip") -CompressionLevel Optimal
+
+          # MSI
+          & wix build (Join-Path $root 'installer\wix\Product.wxs') `
+              -arch x64 `
+              -ext WixToolset.Util.wixext `
+              -d "Version=$env:NUMERIC_VERSION" `
+              -d "StageDir=$service" `
+              -o (Join-Path $out "$base-installer.msi")
+          if ($LASTEXITCODE -ne 0) { throw 'wix build failed.' }
+
+          # setup.exe (ISCC signs setup and uninstaller through the "spsign" sign tool)
+          $signCmd = '$q' + $env:SIGNTOOL + '$q sign /sha1 ' + $env:SIGNING_THUMBPRINT +
+                     ' /s My /fd SHA256 /tr ' + $env:TIMESTAMP_URL + ' /td SHA256 /d $qSecurepoint SSL VPN$q $f'
+          & $env:ISCC `
+              "/DAppVersion=$env:NUMERIC_VERSION" `
+              "/DAppVersionText=$env:VERSION" `
+              "/DStageDir=$service" `
+              "/DOutputDir=$out" `
+              "/DOutputBaseName=$base-setup" `
+              '/DUseSignTool' `
+              "/Sspsign=$signCmd" `
+              (Join-Path $root 'installer\inno\setup.iss')
+          if ($LASTEXITCODE -ne 0) { throw 'ISCC failed.' }
+
+          Get-ChildItem $out | Format-Table Name, Length
+
+      - name: Sign installers
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'dist'
+          $base = "$($env:PRODUCT_FILE_NAME)-$($env:VERSION)"
+          $msi = Join-Path $out "$base-installer.msi"
+          $setup = Join-Path $out "$base-setup.exe"
+
+          $signed = $false
+          for ($i = 1; $i -le 3 -and -not $signed; $i++) {
+            & $env:SIGNTOOL sign /sha1 $env:SIGNING_THUMBPRINT /s My /fd SHA256 /tr $env:TIMESTAMP_URL /td SHA256 /d 'Securepoint SSL VPN' $msi
+            if ($LASTEXITCODE -eq 0) { $signed = $true } else { Start-Sleep -Seconds (10 * $i) }
+          }
+          if (-not $signed) { throw "Signing failed: $msi" }
+
+          foreach ($file in $msi, $setup) {
+            $sig = Get-AuthenticodeSignature $file
+            if ($sig.SignerCertificate.Thumbprint -ne $env:SIGNING_THUMBPRINT) { throw "$file is not signed with the release certificate." }
+            Write-Host "$file signed by $($sig.SignerCertificate.Subject) (status: $($sig.Status))"
+          }
+
+          $sums = @(Get-ChildItem $out -File | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          })
+          $sums | Set-Content -Path (Join-Path $out "$base-SHA256SUMS.txt") -Encoding ascii
+          $sums | Write-Host
+
+      - name: Upload workflow artifacts
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ env.PRODUCT_FILE_NAME }}-${{ steps.version.outputs.version }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload to GitHub release
+        if: steps.version.outputs.dry_run == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'dist'
+          $base = "$($env:PRODUCT_FILE_NAME)-$($env:VERSION)"
+          $files = @(
+            (Join-Path $out "$base-portable.zip"),
+            (Join-Path $out "$base-installer.msi"),
+            (Join-Path $out "$base-setup.exe"),
+            (Join-Path $out "$base-SHA256SUMS.txt")
+          )
+          gh release upload $env:TAG @files --clobber --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed.' }
+
+      - name: Remove signing certificate
+        if: always()
+        run: |
+          Remove-Item (Join-Path $env:RUNNER_TEMP 'signing.pfx') -Force -ErrorAction SilentlyContinue
+          if ($env:SIGNING_IMPORTED) {
+            foreach ($thumb in $env:SIGNING_IMPORTED.Split(',')) {
+              Remove-Item "Cert:\CurrentUser\My\$thumb" -DeleteKey -ErrorAction SilentlyContinue
+              Remove-Item "Cert:\CurrentUser\CA\$thumb" -ErrorAction SilentlyContinue
+            }
+          }
+          Write-Host 'Signing material removed.'

@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Securepoint SSL VPN - MSI package (WiX Toolset v5).
+
+  Built by .github/workflows/release.yml:
+    wix build Product.wxs -arch x64 -ext WixToolset.Util.wixext
+              -d Version=<x.y.z> -d StageDir=<staged service variant>
+
+  StageDir must contain the service variant layout:
+    SSLVpnClient.exe, SPSSLVpnService.exe, checksum.exe, Qt runtime,
+    bin\openvpn.exe, bin\tapinstall.exe, bin\driver\OemVista.inf,
+    bin\driver\win10\OemVista.inf
+
+  The UpgradeCode must never change, otherwise upgrades install side by side.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <?ifndef Version?>
+    <?error Pass the product version with -d Version=x.y.z ?>
+  <?endif?>
+  <?ifndef StageDir?>
+    <?error Pass the staged files directory with -d StageDir=<path> ?>
+  <?endif?>
+
+  <?define ServiceName = "Securepoint VPN" ?>
+
+  <Package Name="Securepoint SSL VPN"
+           Manufacturer="Securepoint"
+           Version="$(var.Version)"
+           UpgradeCode="8BA3B6BD-3A33-4DA2-A7EC-415612111DF9"
+           Scope="perMachine"
+           Compressed="yes"
+           InstallerVersion="500">
+
+    <SummaryInformation Description="Securepoint SSL VPN Client" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(sys.SOURCEFILEDIR)..\..\client\data\images_new\app-icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Securepoint SSL VPN" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="Securepoint SSL VPN" Level="1">
+      <ComponentRef Id="ClientExe" />
+      <ComponentRef Id="ServiceExe" />
+      <ComponentGroupRef Id="AppFiles" />
+    </Feature>
+
+    <!-- Client with Start menu shortcut -->
+    <Component Id="ClientExe" Directory="INSTALLFOLDER">
+      <File Id="ClientExe" Source="$(var.StageDir)\SSLVpnClient.exe" KeyPath="yes">
+        <Shortcut Id="ClientStartMenuShortcut"
+                  Directory="ProgramMenuFolder"
+                  Name="Securepoint SSL VPN"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AppIcon.ico"
+                  Advertise="yes" />
+      </File>
+    </Component>
+
+    <!-- Windows service (same name and binary as "SPSSLVpnService.exe -i") -->
+    <Component Id="ServiceExe" Directory="INSTALLFOLDER">
+      <File Id="ServiceExe" Source="$(var.StageDir)\SPSSLVpnService.exe" KeyPath="yes" />
+      <ServiceInstall Id="VpnServiceInstall"
+                      Name="$(var.ServiceName)"
+                      DisplayName="$(var.ServiceName)"
+                      Description="OpenVPN wrapper to connect to an OpenVPN server without administrator permission"
+                      Type="ownProcess"
+                      Start="auto"
+                      ErrorControl="normal"
+                      Vital="yes" />
+      <!-- Remove="both" also replaces a service left behind by an older installer. -->
+      <ServiceControl Id="VpnServiceControl"
+                      Name="$(var.ServiceName)"
+                      Start="install"
+                      Stop="both"
+                      Remove="both"
+                      Wait="yes" />
+    </Component>
+
+    <!-- Everything else from the stage directory (Qt runtime, bin\, drivers, ...) -->
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(var.StageDir)\**">
+        <Exclude Files="$(var.StageDir)\SSLVpnClient.exe" />
+        <Exclude Files="$(var.StageDir)\SPSSLVpnService.exe" />
+      </Files>
+    </ComponentGroup>
+
+    <!--
+      TAP driver (tap0901) via tapinstall.exe, run hidden through WixQuietExec.
+      Return="ignore": the service installs the driver on demand as well, so a
+      failed or reboot-pending driver install must not roll back the package.
+    -->
+    <SetProperty Id="InstallTapDriver"
+                 Value="&quot;[INSTALLFOLDER]bin\tapinstall.exe&quot; install &quot;[INSTALLFOLDER]bin\driver\win10\OemVista.inf&quot; tap0901"
+                 Before="InstallTapDriver"
+                 Sequence="execute" />
+    <CustomAction Id="InstallTapDriver"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <SetProperty Id="RemoveTapDriver"
+                 Value="&quot;[INSTALLFOLDER]bin\tapinstall.exe&quot; remove tap0901"
+                 Before="RemoveTapDriver"
+                 Sequence="execute" />
+    <CustomAction Id="RemoveTapDriver"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <!-- First install only (not on repair); a major upgrade removes and re-adds it. -->
+      <Custom Action="InstallTapDriver" After="InstallFiles" Condition="NOT Installed AND NOT REMOVE" />
+      <!-- Full uninstall: the service is already stopped (StopServices) at this point. -->
+      <Custom Action="RemoveTapDriver" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
+    <!--
+      User data is not touched on uninstall: per-user data lives in %APPDATA%,
+      checksums in the HKLM registry (Securepoint\SSLVPN), and files the service
+      creates at runtime (service.ini, logs) are not part of this package.
+    -->
+  </Package>
+</Wix>
