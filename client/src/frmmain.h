@@ -9,6 +9,7 @@
 #include <QtCore/QMargins>
 #include <QtCore/QRect>
 #include <QtCore/QSize>
+#include <QtCore/QPoint>
 
 namespace Ui {
 class FrmMain;
@@ -16,7 +17,8 @@ class FrmMain;
 
 class WidgetFactory;
 class QGridLayout;
-class QSizeGrip;
+class QMouseEvent;
+class QResizeEvent;
 
 class FrmMain : public QMainWindow
 {
@@ -63,8 +65,10 @@ public:
 protected:
     void showEvent(QShowEvent *event);
     void hideEvent(QHideEvent *event);
+    void resizeEvent(QResizeEvent *event);
     void paintEvent(QPaintEvent*);
     bool nativeEvent(const QByteArray &eventType, void *message, long *result);
+    bool eventFilter(QObject *object, QEvent *event);
 public slots:
     void setDisconnected (int id);
     void setError (int id, QString message);
@@ -119,13 +123,18 @@ private:
 
     // Window geometry handling (resize, move, persistence)
     QGridLayout *centralLayout;
-    QSizeGrip *sizeGrip;
     QSize defaultFrameSize;
     QRect customGeometry;
-    QRect sizeMoveStartGeometry;
     bool hasCustomGeometry;
     bool usingCustomGeometry;
     bool geometryChanged;
+
+    // Move/resize with the mouse (hit test code of the grabbed area)
+    int geometryDragZone;
+    bool geometryDragActive;
+    QPoint geometryDragStartPos;
+    QRect geometryDragStartGeometry;
+    int geometryCursorZone;
 
     void setFrameMargins (const QMargins &margins);
     QRect frameRectInWindow () const;
@@ -138,6 +147,9 @@ private:
     void loadWindowGeometry ();
     void saveWindowGeometry ();
     int hitTest (int x, int y) const;
+    bool handleGeometryMouseEvent (QMouseEvent *event);
+    QRect draggedGeometry (const QPoint &globalPos) const;
+    void updateGeometryCursor (int zone);
 };
 
 #endif // FRMMAIN_H
