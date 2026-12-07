@@ -26,6 +26,8 @@ class Settings : public QObject
     Q_PROPERTY (bool dhShowSmallKeyInformation READ dhShowSmallKeyInformation WRITE setDhShowSmallKeyInformation)
 
     Q_PROPERTY (bool sendToTrayAfterConnect READ sendToTrayAfterConnect WRITE setSendToTrayAfterConnect)
+
+    Q_PROPERTY (QString mainWindowGeometry READ mainWindowGeometry WRITE setMainWindowGeometry)
 public:
     static Settings *instance ();
     virtual ~Settings(){}
@@ -94,6 +96,10 @@ public:
     void setSendToTrayAfterConnect (bool flag);
     bool sendToTrayAfterConnect () const;
 
+    // Geometry of the main window as "x,y,width,height", empty if never moved or resized
+    void setMainWindowGeometry (const QString &value);
+    QString mainWindowGeometry () const;
+
 private:
     Settings();
     static Settings *mInst;
@@ -119,6 +125,8 @@ private:
 
     bool isManaged;
     bool isSendToTrayAfterConnect;
+
+    QString mainWindowGeometryValue;
 
     QString _startConfigPath;
     QString _startUser;
