@@ -164,6 +164,9 @@ INCLUDEPATH +=  . \
                 src/wizard \
                 src/zip
 
+# Make sure the linker finds the ANGLE import libs in the Qt installation.
+QMAKE_LIBDIR += $$[QT_INSTALL_LIBS]
+
 LIBS += -llibEGL \
     -llibGLESv2 \
     -lgdi32 \
