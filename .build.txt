@@ -4,7 +4,9 @@ To build the vpn client you will need:
 	- Visual Studio 2019 (MSVC v142 toolset, x86)
 	- Windows 10 SDK
 
-Open the pro-file(client/service) with Qt-Creator and click build. No other dependencies are needed.
+Open the pro-file(client/service) with Qt-Creator and click build.
+To run the client, OpenSSL 1.1 runtime DLLs, OpenVPN and the TAP driver tools are needed as well;
+see installer/README.md for the required versions and the expected layout.
 
 The client variant is selected with the DEFINES lines in client/SSLVpnClient.pro:
 To build the service version uncomment the DEFINES line below "# Service" and comment out the one below "# _PORTABLE".
