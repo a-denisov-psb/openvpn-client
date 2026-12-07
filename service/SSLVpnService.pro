@@ -1,5 +1,8 @@
 TEMPLATE = app
 TARGET = SPSSLVpnService
+# Sources include "release/<name>.moc"; keep moc output there also
+# for single-config builds (CONFIG-=debug_and_release).
+MOC_DIR = release
 
 QT += core sql network
 
