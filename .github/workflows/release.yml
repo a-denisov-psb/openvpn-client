@@ -424,6 +424,7 @@ jobs:
               -ext WixToolset.Util.wixext `
               -d "Version=$env:NUMERIC_VERSION" `
               -d "StageDir=$service" `
+              -pdbtype none `
               -o (Join-Path $out "$base-installer.msi")
           if ($LASTEXITCODE -ne 0) { throw 'wix build failed.' }
 
