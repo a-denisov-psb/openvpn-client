@@ -1,0 +1,9 @@
+# Store text files with LF in the repository; Git picks the working-tree
+# line endings per platform (core.autocrlf / core.eol).
+* text=auto
+
+# Binary files: never convert, never diff as text
+*.png binary
+*.gif binary
+*.jpg binary
+*.ico binary
