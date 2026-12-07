@@ -122,6 +122,7 @@ jobs:
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $tools = Join-Path $vsPath 'VC\Tools\MSVC'
+          "vcvarsall=$(Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat')" >> $env:GITHUB_OUTPUT
           $match = Get-ChildItem $tools -Directory -Filter "$env:MSVC_PREFERRED_TOOLSET*" -ErrorAction SilentlyContinue
           if ($match) {
             Write-Host "Using MSVC toolset $env:MSVC_PREFERRED_TOOLSET ($($match[0].Name))"
@@ -132,14 +133,38 @@ jobs:
             "toolset=" >> $env:GITHUB_OUTPUT
           }
 
+      # Same as a Developer Command Prompt (x86): run vcvarsall.bat and export
+      # every variable it changes to the following steps.
       - name: Set up MSVC (x86)
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x86
-          toolset: ${{ steps.toolset.outputs.toolset }}
+        env:
+          VCVARSALL: ${{ steps.toolset.outputs.vcvarsall }}
+          TOOLSET: ${{ steps.toolset.outputs.toolset }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vcvarsArgs = 'x86'
+          if ($env:TOOLSET) { $vcvarsArgs += " -vcvars_ver=$env:TOOLSET" }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $lines = & cmd.exe /d /c "`"$env:VCVARSALL`" $vcvarsArgs >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvarsall.bat $vcvarsArgs failed." }
+
+          $oldPath = $env:PATH -split ';'
+          foreach ($line in $lines) {
+            if ($line -notmatch '^([^=]+)=(.*)$') { continue }
+            $name = $Matches[1]; $value = $Matches[2]
+            if ($name -ieq 'Path') {
+              # New entries only. The runner puts the last GITHUB_PATH line first, so write them reversed.
+              $added = @($value -split ';' | Where-Object { $_ -and $oldPath -notcontains $_ })
+              [array]::Reverse($added)
+              $added | ForEach-Object { $_ >> $env:GITHUB_PATH }
+            } elseif ($before[$name] -cne $value) {
+              "$name=$value" >> $env:GITHUB_ENV
+            }
+          }
+          if (-not ($lines -match '^VCToolsRedistDir=')) { throw 'vcvarsall.bat did not set VCToolsRedistDir.' }
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -475,7 +500,7 @@ jobs:
 
       - name: Upload workflow artifacts
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.PRODUCT_FILE_NAME }}-${{ steps.version.outputs.version }}
           path: ${{ runner.temp }}/dist/
