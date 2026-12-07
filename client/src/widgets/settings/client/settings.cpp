@@ -410,3 +410,20 @@ void Settings::save(const QString &name, const QString &value)
     {
         return this->isSendToTrayAfterConnect;
     }
+
+    void Settings::setMainWindowGeometry(const QString &value)
+    {
+        // Change
+        if (value == this->mainWindowGeometryValue) {
+            return;
+        }
+        // Value have been changed
+        this->mainWindowGeometryValue = value;
+        //
+        this->save(QLatin1String("mainWindowGeometry"), this->mainWindowGeometryValue);
+    }
+
+    QString Settings::mainWindowGeometry() const
+    {
+        return this->mainWindowGeometryValue;
+    }

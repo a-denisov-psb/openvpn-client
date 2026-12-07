@@ -6,12 +6,17 @@
 #include <QtCore/QEvent>
 #include <QtGui/QShowEvent>
 #include <QtGui/QMovie>
+#include <QtCore/QMargins>
+#include <QtCore/QRect>
+#include <QtCore/QSize>
 
 namespace Ui {
 class FrmMain;
 }
 
 class WidgetFactory;
+class QGridLayout;
+class QSizeGrip;
 
 class FrmMain : public QMainWindow
 {
@@ -57,6 +62,7 @@ public:
 
 protected:
     void showEvent(QShowEvent *event);
+    void hideEvent(QHideEvent *event);
     void paintEvent(QPaintEvent*);
     bool nativeEvent(const QByteArray &eventType, void *message, long *result);
 public slots:
@@ -87,6 +93,9 @@ private slots:
 
     void showWizard();
 
+    void screensChanged();
+    void checkWindowOnScreens();
+
 private:
     static FrmMain* mInst;
     explicit FrmMain();
@@ -107,6 +116,28 @@ private:
     bool m_bTaskBarAutoHide;
     void checkTaskBarAutoHideProperty ();
     QString updateVersion;
+
+    // Window geometry handling (resize, move, persistence)
+    QGridLayout *centralLayout;
+    QSizeGrip *sizeGrip;
+    QSize defaultFrameSize;
+    QRect customGeometry;
+    QRect sizeMoveStartGeometry;
+    bool hasCustomGeometry;
+    bool usingCustomGeometry;
+    bool geometryChanged;
+
+    void setFrameMargins (const QMargins &margins);
+    QRect frameRectInWindow () const;
+    QSize clampedFrameSize (const QSize &size, const QSize &available) const;
+    QSize trayFrameSize (const QRect &available) const;
+    QRect validatedGeometry (const QRect &geometry) const;
+    bool applyCustomGeometry ();
+    void finishShow (QShowEvent *event);
+    void userChangedGeometry (const QRect &windowRect);
+    void loadWindowGeometry ();
+    void saveWindowGeometry ();
+    int hitTest (int x, int y) const;
 };
 
 #endif // FRMMAIN_H

@@ -25,7 +25,14 @@ extern QString g_strClientName;
 #include <QtCore/QDebug>
 #include <QtWidgets/QMenu>
 #include <QtGui/QPainter>
+#include <QtGui/QScreen>
+#include <QtCore/QTimer>
+#include <QtCore/QStringList>
+#include <QtWidgets/QGridLayout>
+#include <QtWidgets/QSizeGrip>
+#include <QtGui/QMouseEvent>
 #include <utils.h>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <condition_variable>
@@ -59,6 +66,47 @@ extern QString g_strClientName;
 
 // Magic number for the arrow in window position calculation
 #define ARROW_HEIGHT 28
+
+// Window geometry handling (unscaled values, multiplied with windowsDpiScale())
+#define RESIZE_BORDER_WIDTH 6
+#define TITLE_BAR_HEIGHT 20
+#define CLOSE_BUTTON_AREA_WIDTH 25
+
+// Minimum visible part of the title bar to accept a saved window position
+#define MIN_VISIBLE_TITLE_WIDTH 100
+#define MIN_VISIBLE_TITLE_HEIGHT 20
+
+// Size grip which reports a resize done without the native move/size loop
+class MainWindowSizeGrip : public QSizeGrip
+{
+public:
+    MainWindowSizeGrip(QWidget *parent, std::function<void(const QRect &)> resized)
+        : QSizeGrip(parent),
+          resizedCallback(resized)
+    {
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent *event)
+    {
+        this->startGeometry = this->window()->geometry();
+        QSizeGrip::mousePressEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event)
+    {
+        QSizeGrip::mouseReleaseEvent(event);
+
+        const QRect windowRect (this->window()->geometry());
+        if (windowRect != this->startGeometry && this->resizedCallback) {
+            this->resizedCallback(windowRect);
+        }
+    }
+
+private:
+    std::function<void(const QRect &)> resizedCallback;
+    QRect startGeometry;
+};
 
 
 // Pragma to use SHAppBarMessage
@@ -338,48 +386,48 @@ bool FrmMain::nativeEvent(const QByteArray &eventType, void *message, long *resu
         }
         case static_cast<UINT>(WM_NCHITTEST):
         {
+            // Resize on the window edges and move on the title bar in all modes
+            POINT p;
+            p.x = static_cast<short>(LOWORD(winMessage->lParam));
+            p.y = static_cast<short>(HIWORD(winMessage->lParam));
 
-
-            LRESULT hit = DefWindowProc(winMessage->hwnd, winMessage->message, (int) winMessage->wParam, (int) winMessage->lParam);
-
-            // check if moving is allowed
-            // If not we always return hit client and not caption
-
-            if(!bAllowMove) {
+            // Get the client coordinate from the cursor position
+            if (!ScreenToClient(winMessage->hwnd, &p)) {
                 return QWidget::nativeEvent(eventType, message, result);
             }
 
+            int hit = this->hitTest(p.x, p.y);
             if (hit == HTCLIENT) {
-                // Cehck if the hit was in the title bar
-                POINT p;
-
-                if (GetCursorPos(&p)) {
-
-                    // Get the client coordinate from the cursor position
-                    if (ScreenToClient(winMessage->hwnd, &p))
-                    {
-                        if (p.y < 20) {
-                            // Hit was in the title bar
-                            *result = HTCAPTION;
-                        }
-                        else
-                        {
-                           return false;
-                        }
-
-                        RECT rect;
-                        GetWindowRect(winMessage->hwnd, &rect);
-
-                        // Check if the hit was on close button
-                        if(p.x > ((rect.right - rect.left) - 25)) {
-                            // Hit was on X button, so execute original wndProc
-
-                            return QWidget::nativeEvent(eventType, message, result);
-                        }
-                    }
-                }
+                // Let Qt handle the hit
+                return QWidget::nativeEvent(eventType, message, result);
             }
+
+            *result = hit;
             return true;
+        }
+        case static_cast<UINT>(WM_ENTERSIZEMOVE):
+        {
+            // Remember the geometry to detect a move or resize by the user
+            RECT rect;
+            GetWindowRect(winMessage->hwnd, &rect);
+            this->sizeMoveStartGeometry = QRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+
+            return QWidget::nativeEvent(eventType, message, result);
+        }
+        case static_cast<UINT>(WM_EXITSIZEMOVE):
+        {
+            RECT rect;
+            GetWindowRect(winMessage->hwnd, &rect);
+            const QRect windowRect (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+
+            if (windowRect != this->sizeMoveStartGeometry) {
+                // Apply after the move/size loop has finished
+                QTimer::singleShot(0, this, [this, windowRect]() {
+                    this->userChangedGeometry(windowRect);
+                });
+            }
+
+            return QWidget::nativeEvent(eventType, message, result);
         }
         default:
         {
@@ -493,7 +541,12 @@ FrmMain::FrmMain()
       ui(new Ui::FrmMain),
       qCurrentArrow(nullptr),
       widgetFactory(new WidgetFactory),
-      updateUITimer(nullptr)
+      updateUITimer(nullptr),
+      centralLayout(nullptr),
+      sizeGrip(nullptr),
+      hasCustomGeometry(false),
+      usingCustomGeometry(false),
+      geometryChanged(false)
 {
     ui->setupUi(this);
 
@@ -641,6 +694,31 @@ FrmMain::FrmMain()
     geom.setSize(size);
     setGeometry(geom);
 
+    // The default size is also the minimum size, the window can only grow
+    this->defaultFrameSize = size;
+    this->setMinimumSize(this->defaultFrameSize);
+
+    // Let the frame follow the window size, the margins leave room for the tray arrow
+    this->centralLayout = new QGridLayout(ui->centralWidget);
+    this->centralLayout->setContentsMargins(0, 0, 0, 0);
+    this->centralLayout->setSpacing(0);
+    this->centralLayout->addWidget(ui->frameMainWindow, 0, 0);
+
+    // Size grip in the bottom right corner of the frame as a fallback for resizing
+    this->sizeGrip = new MainWindowSizeGrip(ui->centralWidget, [this](const QRect &windowRect) {
+        this->userChangedGeometry(windowRect);
+    });
+    this->centralLayout->addWidget(this->sizeGrip, 0, 0, Qt::AlignBottom | Qt::AlignRight);
+    this->sizeGrip->raise();
+
+    // Load the saved geometry, it is validated against the screens when the window is shown
+    this->loadWindowGeometry();
+
+    // Re-validate the window position when the screen configuration changes
+    QObject::connect(qApp, &QGuiApplication::screenAdded, this, &FrmMain::screensChanged);
+    QObject::connect(qApp, &QGuiApplication::screenRemoved, this, &FrmMain::screensChanged);
+    this->screensChanged();
+
     static QImage img;
 
     // once again do some image scaling for the dpi scaling options
@@ -760,6 +838,8 @@ void FrmMain::closeApplication()
     //
     // Exit the vpn client
     //
+    this->saveWindowGeometry();
+
     this->trayIcon->hide();
 
     // Fullfil all waiting conditions
@@ -888,6 +968,14 @@ void FrmMain::showEvent(QShowEvent *event)
     // Get the taskbar auto hide value
     this->checkTaskBarAutoHideProperty();
 
+    // A custom geometry (saved or set by the user) replaces the tray anchored placement
+    if (this->applyCustomGeometry()) {
+        this->finishShow(event);
+        return;
+    }
+
+    this->usingCustomGeometry = false;
+
     QScreen  *desktop = qApp->primaryScreen();
 
     // First we try only single screens
@@ -991,8 +1079,10 @@ void FrmMain::showEvent(QShowEvent *event)
 
     HWND hNotifyArea = FindWindowEx(NULL, NULL, _TEXT("NotifyIconOverflowWindow"), _TEXT(""));
 
-    static int origW = this->width();
-    static int origH = this->height();
+    // Size of the frame (default or saved size), the arrow is added around it
+    const QSize frameSize (this->trayFrameSize(desktop->availableGeometry()));
+    const int origW (frameSize.width());
+    const int origH (frameSize.height());
 
 
     int oriX (0);
@@ -1022,8 +1112,8 @@ void FrmMain::showEvent(QShowEvent *event)
 
             if(prevX == -1 && prevY == -1)
             {
-                positionIconHorizontalSpace = (screenGeometry.width() / 2 - this->width() / 2);
-                positionIconVerticalSpace = screenGeometry.height() / 2 - this->height() / 2;
+                positionIconHorizontalSpace = (screenGeometry.width() / 2 - origW / 2);
+                positionIconVerticalSpace = screenGeometry.height() / 2 - origH / 2;
             }
             else if(this->isVisible())
             {
@@ -1037,12 +1127,12 @@ void FrmMain::showEvent(QShowEvent *event)
             }
 
             //
+            this->setFrameMargins(QMargins());
             this->setGeometry(positionIconHorizontalSpace, positionIconVerticalSpace, origW, origH);
-            ui->frameMainWindow->setGeometry(0, 0, ui->frameMainWindow->width(), ui->frameMainWindow->height());
 
             orientation = Orientation::CENTER;
         } else {
-            this->setGeometry(trayIconRightTopCorner.x() - positionIconHorizontalSpace, trayIconRightTopCorner.y() - ui->frameMainWindow->height() - positionIconVerticalSpace, this->width(), this->height());
+            this->setGeometry(trayIconRightTopCorner.x() - positionIconHorizontalSpace, trayIconRightTopCorner.y() - origH - positionIconVerticalSpace, this->width(), this->height());
         }
     } else {
         bSavePos = false;
@@ -1057,7 +1147,7 @@ void FrmMain::showEvent(QShowEvent *event)
 
             positionIconHorizontalSpace = -(rect.right - trayIconRightTopCorner.x()) + 2;
 
-            positionIconVerticalSpace = ui->frameMainWindow->height() - qCurrentArrow->size().height()*2; // Change to substract something from desktop height?!
+            positionIconVerticalSpace = origH - qCurrentArrow->size().height()*2; // Change to substract something from desktop height?!
 
             arrowX = 1;
             arrowY = trayIconRightTopCorner.y() - qCurrentArrow->size().height() / 4;
@@ -1073,7 +1163,7 @@ void FrmMain::showEvent(QShowEvent *event)
             oriY = qCurrentArrow->height();
 
             // Did the window fit completly
-            positionIconVerticalSpace = (trayIconRightTopCorner.y() - rect.top) + ui->frameMainWindow->height() + qCurrentArrow->height() - 6;
+            positionIconVerticalSpace = (trayIconRightTopCorner.y() - rect.top) + origH + qCurrentArrow->height() - 6;
 
             if (freeHorizontalSpace > origW) {
                 // Set left corner of the dialog above the icon
@@ -1124,7 +1214,7 @@ void FrmMain::showEvent(QShowEvent *event)
 
             positionIconHorizontalSpace = -(rect.left - trayIconRightTopCorner.x() - (origW + oriX)) - 5;
 
-            positionIconVerticalSpace = ui->frameMainWindow->height() - qCurrentArrow->size().height()*2;
+            positionIconVerticalSpace = origH - qCurrentArrow->size().height()*2;
 
 
             arrowY = trayIconRightTopCorner.y() - qCurrentArrow->size().height() / 4;
@@ -1134,10 +1224,11 @@ void FrmMain::showEvent(QShowEvent *event)
             frameY = 0;
         }
 
+        // The frame is placed inside the window, the remaining space shows the arrow
+        this->setFrameMargins(QMargins(frameX, frameY, oriX - frameX, oriY - frameY));
+
         // Set the new geomentry of the dialog
         this->setGeometry(trayIconRightTopCorner.x() - positionIconHorizontalSpace, trayIconRightTopCorner.y() - positionIconVerticalSpace, origW + oriX, origH + oriY);
-
-        ui->frameMainWindow->setGeometry(frameX, frameY, ui->frameMainWindow->width(), ui->frameMainWindow->height());
     }
 
     if(orientation == Orientation::BOTTOM || orientation == Orientation::LEFT || orientation == Orientation::RIGHT) {
@@ -1159,6 +1250,11 @@ void FrmMain::showEvent(QShowEvent *event)
         arrowX = point.x;
     }
 
+    this->finishShow(event);
+}
+
+void FrmMain::finishShow(QShowEvent *event)
+{
     // Show and activate window
     this->show();
 
@@ -1179,6 +1275,322 @@ void FrmMain::showEvent(QShowEvent *event)
     }
     else
         SetWindowPos((HWND)this->winId(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+}
+
+void FrmMain::hideEvent(QHideEvent *event)
+{
+    // Save the geometry if the user moved or resized the window
+    this->saveWindowGeometry();
+
+    QMainWindow::hideEvent(event);
+}
+
+void FrmMain::setFrameMargins(const QMargins &margins)
+{
+    //
+    // Set the space between the window and the frame (used for the tray arrow)
+    //
+
+    this->centralLayout->setContentsMargins(margins);
+}
+
+QRect FrmMain::frameRectInWindow() const
+{
+    //
+    // Returns the rect of the frame in window coordinates
+    //
+
+    return this->rect().marginsRemoved(this->centralLayout->contentsMargins());
+}
+
+QSize FrmMain::clampedFrameSize(const QSize &size, const QSize &available) const
+{
+    //
+    // Clamp the size to the available size and to the minimum size
+    //
+
+    return size.boundedTo(available).expandedTo(this->minimumSize());
+}
+
+QSize FrmMain::trayFrameSize(const QRect &available) const
+{
+    //
+    // Size of the frame for the tray anchored placement, leaves room for the arrow
+    //
+
+    const QSize size (this->hasCustomGeometry ? this->customGeometry.size() : this->defaultFrameSize);
+    const int arrowExtent (qMax(this->qArrowBottom->width(), this->qArrowBottom->height()));
+
+    return this->clampedFrameSize(size, available.size() - QSize(arrowExtent, arrowExtent));
+}
+
+QRect FrmMain::validatedGeometry(const QRect &geometry) const
+{
+    //
+    // Validates the geometry against the current screens
+    // Returns a null rect if the title bar is not reachable on any screen
+    //
+
+    if (!geometry.isValid()) {
+        return QRect();
+    }
+
+    const int titleBarHeight (static_cast<int>(TITLE_BAR_HEIGHT * windowsDpiScale()));
+    const QRect titleBar (geometry.x(), geometry.y(), geometry.width(), titleBarHeight);
+
+    // Find the screen which shows the biggest part of the title bar
+    QScreen *targetScreen (nullptr);
+    int bestVisibleArea (0);
+
+    for (QScreen *screen : QGuiApplication::screens()) {
+        const QRect visible (titleBar.intersected(screen->availableGeometry()));
+
+        if (visible.width() < MIN_VISIBLE_TITLE_WIDTH || visible.height() < qMin(MIN_VISIBLE_TITLE_HEIGHT, titleBarHeight)) {
+            // Not enough of the title bar is visible to grab it
+            continue;
+        }
+
+        const int visibleArea (visible.width() * visible.height());
+        if (visibleArea > bestVisibleArea) {
+            bestVisibleArea = visibleArea;
+            targetScreen = screen;
+        }
+    }
+
+    if (!targetScreen) {
+        return QRect();
+    }
+
+    // Clamp the size to the target screen and keep the window inside of it
+    const QRect available (targetScreen->availableGeometry());
+    const QSize size (this->clampedFrameSize(geometry.size(), available.size()));
+
+    const int x (qMax(available.left(), qMin(geometry.x(), available.x() + available.width() - size.width())));
+    const int y (qMax(available.top(), qMin(geometry.y(), available.y() + available.height() - size.height())));
+
+    return QRect(QPoint(x, y), size);
+}
+
+bool FrmMain::applyCustomGeometry()
+{
+    //
+    // Place the window at the custom geometry without the tray arrow
+    // Returns false if there is no usable custom geometry
+    //
+
+    if (!this->hasCustomGeometry) {
+        return false;
+    }
+
+    const QRect target (this->validatedGeometry(this->customGeometry));
+    if (target.isNull()) {
+        // The position is not reachable on the current screens, use the tray anchored placement
+        return false;
+    }
+
+    // No arrow, the window is the frame
+    this->qCurrentArrow = nullptr;
+    arrowX = 0;
+    arrowY = 0;
+
+    bSavePos = true;
+    bAllowMove = true;
+    orientation = Orientation::CENTER;
+
+    this->setFrameMargins(QMargins());
+    this->setGeometry(target);
+
+    this->customGeometry = target;
+    this->usingCustomGeometry = true;
+
+    return true;
+}
+
+void FrmMain::userChangedGeometry(const QRect &windowRect)
+{
+    //
+    // The user moved or resized the window, from now on a custom geometry is used
+    //
+
+    const QRect frameRect (windowRect.marginsRemoved(this->centralLayout->contentsMargins()));
+
+    if (!this->usingCustomGeometry) {
+        // Remove the arrow and shrink the window to the frame
+        this->qCurrentArrow = nullptr;
+        arrowX = 0;
+        arrowY = 0;
+
+        bSavePos = true;
+        bAllowMove = true;
+        orientation = Orientation::CENTER;
+
+        this->setFrameMargins(QMargins());
+        this->setGeometry(frameRect);
+
+        // Same z-order as the centered window
+        SetWindowPos((HWND)this->winId(), HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE);
+        SetWindowPos((HWND)this->winId(), HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE);
+
+        this->update();
+    }
+
+    this->customGeometry = this->geometry();
+    this->hasCustomGeometry = true;
+    this->usingCustomGeometry = true;
+    this->geometryChanged = true;
+}
+
+void FrmMain::loadWindowGeometry()
+{
+    //
+    // Load the saved window geometry ("x,y,width,height")
+    //
+
+    const QStringList values (Settings::instance()->mainWindowGeometry().split(QLatin1Char(',')));
+    if (values.size() != 4) {
+        return;
+    }
+
+    bool ok[4];
+    const QRect geometry (values.at(0).toInt(&ok[0]), values.at(1).toInt(&ok[1]), values.at(2).toInt(&ok[2]), values.at(3).toInt(&ok[3]));
+
+    if (!ok[0] || !ok[1] || !ok[2] || !ok[3] || !geometry.isValid()) {
+        return;
+    }
+
+    this->customGeometry = geometry;
+    this->hasCustomGeometry = true;
+}
+
+void FrmMain::saveWindowGeometry()
+{
+    //
+    // Save the geometry only if the user moved or resized the window
+    //
+
+    if (!this->geometryChanged || !this->hasCustomGeometry) {
+        return;
+    }
+
+    this->geometryChanged = false;
+
+    Settings::instance()->setMainWindowGeometry(QString("%1,%2,%3,%4")
+                                                .arg(this->customGeometry.x())
+                                                .arg(this->customGeometry.y())
+                                                .arg(this->customGeometry.width())
+                                                .arg(this->customGeometry.height()));
+}
+
+int FrmMain::hitTest(int x, int y) const
+{
+    //
+    // Determine the non client area for the given point in window coordinates
+    //
+
+    const QRect frameRect (this->frameRectInWindow());
+    if (!frameRect.contains(x, y)) {
+        // Outside of the frame, e.g. the arrow
+        return HTCLIENT;
+    }
+
+    // Never resize or move on the close button
+    const QRect closeButtonRect (ui->cmdCloseWindow->mapTo(this, QPoint(0, 0)), ui->cmdCloseWindow->size());
+    if (closeButtonRect.contains(x, y)) {
+        return HTCLIENT;
+    }
+
+    // Resize on the window edges and corners
+    const int border (static_cast<int>(RESIZE_BORDER_WIDTH * windowsDpiScale()));
+
+    const bool left (x < frameRect.left() + border);
+    const bool right (x > frameRect.right() - border);
+    const bool top (y < frameRect.top() + border);
+    const bool bottom (y > frameRect.bottom() - border);
+
+    if (top && left) {
+        return HTTOPLEFT;
+    } else if (top && right) {
+        return HTTOPRIGHT;
+    } else if (bottom && left) {
+        return HTBOTTOMLEFT;
+    } else if (bottom && right) {
+        return HTBOTTOMRIGHT;
+    } else if (left) {
+        return HTLEFT;
+    } else if (right) {
+        return HTRIGHT;
+    } else if (top) {
+        return HTTOP;
+    } else if (bottom) {
+        return HTBOTTOM;
+    }
+
+    // Move on the title bar, the close button area is excluded
+    const int titleBarHeight (static_cast<int>(TITLE_BAR_HEIGHT * windowsDpiScale()));
+    const int closeButtonAreaWidth (static_cast<int>(CLOSE_BUTTON_AREA_WIDTH * windowsDpiScale()));
+
+    if (y < frameRect.top() + titleBarHeight && x <= frameRect.right() - closeButtonAreaWidth) {
+        return HTCAPTION;
+    }
+
+    return HTCLIENT;
+}
+
+void FrmMain::screensChanged()
+{
+    //
+    // A screen was added or removed, or a screen changed its resolution or dpi
+    //
+
+    // Watch all current screens for resolution and dpi changes
+    for (QScreen *screen : QGuiApplication::screens()) {
+        QObject::connect(screen, &QScreen::availableGeometryChanged, this, &FrmMain::screensChanged, Qt::UniqueConnection);
+        QObject::connect(screen, &QScreen::logicalDotsPerInchChanged, this, &FrmMain::screensChanged, Qt::UniqueConnection);
+    }
+
+    // Give Windows some time to settle the new screen layout
+    QTimer::singleShot(250, this, &FrmMain::checkWindowOnScreens);
+}
+
+void FrmMain::checkWindowOnScreens()
+{
+    //
+    // Make sure the visible window is still reachable on the current screens
+    // A hidden window is validated the next time it is shown
+    //
+
+    if (!this->isVisible()) {
+        return;
+    }
+
+    if (!this->usingCustomGeometry) {
+        // Tray anchored window, anchor it again
+        this->taskBarMove();
+        return;
+    }
+
+    const QRect current (this->geometry());
+    QRect target (this->validatedGeometry(current));
+
+    if (target.isNull()) {
+        // Not reachable anymore, move it into the primary screen
+        QScreen *primaryScreen (QGuiApplication::primaryScreen());
+        if (!primaryScreen) {
+            return;
+        }
+
+        const QRect available (primaryScreen->availableGeometry());
+        const QSize size (this->clampedFrameSize(current.size(), available.size()));
+
+        target = QRect(QPoint(available.x() + qMax(0, (available.width() - size.width()) / 2),
+                              available.y() + qMax(0, (available.height() - size.height()) / 2)),
+                       size);
+    }
+
+    if (target != current) {
+        this->setGeometry(target);
+        this->customGeometry = target;
+    }
 }
 
 
