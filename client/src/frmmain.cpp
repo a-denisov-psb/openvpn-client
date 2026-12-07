@@ -29,10 +29,11 @@ extern QString g_strClientName;
 #include <QtCore/QTimer>
 #include <QtCore/QStringList>
 #include <QtWidgets/QGridLayout>
-#include <QtWidgets/QSizeGrip>
+#include <QtWidgets/QApplication>
+#include <QtWidgets/QAbstractButton>
 #include <QtGui/QMouseEvent>
+#include <QtGui/QResizeEvent>
 #include <utils.h>
-#include <functional>
 #include <future>
 #include <mutex>
 #include <condition_variable>
@@ -75,38 +76,6 @@ extern QString g_strClientName;
 // Minimum visible part of the title bar to accept a saved window position
 #define MIN_VISIBLE_TITLE_WIDTH 100
 #define MIN_VISIBLE_TITLE_HEIGHT 20
-
-// Size grip which reports a resize done without the native move/size loop
-class MainWindowSizeGrip : public QSizeGrip
-{
-public:
-    MainWindowSizeGrip(QWidget *parent, std::function<void(const QRect &)> resized)
-        : QSizeGrip(parent),
-          resizedCallback(resized)
-    {
-    }
-
-protected:
-    void mousePressEvent(QMouseEvent *event)
-    {
-        this->startGeometry = this->window()->geometry();
-        QSizeGrip::mousePressEvent(event);
-    }
-
-    void mouseReleaseEvent(QMouseEvent *event)
-    {
-        QSizeGrip::mouseReleaseEvent(event);
-
-        const QRect windowRect (this->window()->geometry());
-        if (windowRect != this->startGeometry && this->resizedCallback) {
-            this->resizedCallback(windowRect);
-        }
-    }
-
-private:
-    std::function<void(const QRect &)> resizedCallback;
-    QRect startGeometry;
-};
 
 
 // Pragma to use SHAppBarMessage
@@ -384,47 +353,15 @@ bool FrmMain::nativeEvent(const QByteArray &eventType, void *message, long *resu
             FrmMain::instance()->connectToService();
             break;
         }
-        case static_cast<UINT>(WM_NCHITTEST):
+        case static_cast<UINT>(WM_SETCURSOR):
         {
-            // Resize on the window edges and move on the title bar in all modes
+            // Show a resize cursor on the window edges. WM_NCHITTEST is left to Qt on purpose:
+            // the native move/size loop resizes the layered (translucent) window behind Qt's back,
+            // Windows sends no WM_PAINT to layered windows, so the window was only partially
+            // repainted and could vanish. Moving and resizing is done in eventFilter() instead.
             POINT p;
-            p.x = static_cast<short>(LOWORD(winMessage->lParam));
-            p.y = static_cast<short>(HIWORD(winMessage->lParam));
-
-            // Get the client coordinate from the cursor position
-            if (!ScreenToClient(winMessage->hwnd, &p)) {
-                return QWidget::nativeEvent(eventType, message, result);
-            }
-
-            int hit = this->hitTest(p.x, p.y);
-            if (hit == HTCLIENT) {
-                // Let Qt handle the hit
-                return QWidget::nativeEvent(eventType, message, result);
-            }
-
-            *result = hit;
-            return true;
-        }
-        case static_cast<UINT>(WM_ENTERSIZEMOVE):
-        {
-            // Remember the geometry to detect a move or resize by the user
-            RECT rect;
-            GetWindowRect(winMessage->hwnd, &rect);
-            this->sizeMoveStartGeometry = QRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
-
-            return QWidget::nativeEvent(eventType, message, result);
-        }
-        case static_cast<UINT>(WM_EXITSIZEMOVE):
-        {
-            RECT rect;
-            GetWindowRect(winMessage->hwnd, &rect);
-            const QRect windowRect (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
-
-            if (windowRect != this->sizeMoveStartGeometry) {
-                // Apply after the move/size loop has finished
-                QTimer::singleShot(0, this, [this, windowRect]() {
-                    this->userChangedGeometry(windowRect);
-                });
+            if (this->geometryDragZone == HTCLIENT && GetCursorPos(&p) && ScreenToClient(winMessage->hwnd, &p)) {
+                this->updateGeometryCursor(this->hitTest(p.x, p.y));
             }
 
             return QWidget::nativeEvent(eventType, message, result);
@@ -543,10 +480,12 @@ FrmMain::FrmMain()
       widgetFactory(new WidgetFactory),
       updateUITimer(nullptr),
       centralLayout(nullptr),
-      sizeGrip(nullptr),
       hasCustomGeometry(false),
       usingCustomGeometry(false),
-      geometryChanged(false)
+      geometryChanged(false),
+      geometryDragZone(HTCLIENT),
+      geometryDragActive(false),
+      geometryCursorZone(HTCLIENT)
 {
     ui->setupUi(this);
 
@@ -703,13 +642,6 @@ FrmMain::FrmMain()
     this->centralLayout->setContentsMargins(0, 0, 0, 0);
     this->centralLayout->setSpacing(0);
     this->centralLayout->addWidget(ui->frameMainWindow, 0, 0);
-
-    // Size grip in the bottom right corner of the frame as a fallback for resizing
-    this->sizeGrip = new MainWindowSizeGrip(ui->centralWidget, [this](const QRect &windowRect) {
-        this->userChangedGeometry(windowRect);
-    });
-    this->centralLayout->addWidget(this->sizeGrip, 0, 0, Qt::AlignBottom | Qt::AlignRight);
-    this->sizeGrip->raise();
 
     // Load the saved geometry, it is validated against the screens when the window is shown
     this->loadWindowGeometry();
@@ -1279,10 +1211,26 @@ void FrmMain::finishShow(QShowEvent *event)
 
 void FrmMain::hideEvent(QHideEvent *event)
 {
+    // Stop a running move/resize and reset the resize cursor
+    this->geometryDragZone = HTCLIENT;
+    this->geometryDragActive = false;
+    this->updateGeometryCursor(HTCLIENT);
+
     // Save the geometry if the user moved or resized the window
     this->saveWindowGeometry();
 
     QMainWindow::hideEvent(event);
+}
+
+void FrmMain::resizeEvent(QResizeEvent *event)
+{
+    QMainWindow::resizeEvent(event);
+
+    // The translucent window is a layered window which never receives WM_PAINT,
+    // so Qt gets no expose event when it grows. Repaint it completely on every
+    // size change, otherwise only the moved child widgets are drawn and the rest
+    // of the window stays transparent.
+    this->update();
 }
 
 void FrmMain::setFrameMargins(const QMargins &margins)
@@ -1484,8 +1432,13 @@ void FrmMain::saveWindowGeometry()
 int FrmMain::hitTest(int x, int y) const
 {
     //
-    // Determine the non client area for the given point in window coordinates
+    // Determine the move/resize area for the given point in window coordinates
     //
+
+    if (!this->centralLayout) {
+        // Not fully constructed yet
+        return HTCLIENT;
+    }
 
     const QRect frameRect (this->frameRectInWindow());
     if (!frameRect.contains(x, y)) {
@@ -1493,9 +1446,8 @@ int FrmMain::hitTest(int x, int y) const
         return HTCLIENT;
     }
 
-    // Never resize or move on the close button
-    const QRect closeButtonRect (ui->cmdCloseWindow->mapTo(this, QPoint(0, 0)), ui->cmdCloseWindow->size());
-    if (closeButtonRect.contains(x, y)) {
+    // Never resize or move on a button (close button, settings menu)
+    if (qobject_cast<QAbstractButton *>(this->childAt(x, y))) {
         return HTCLIENT;
     }
 
@@ -1534,6 +1486,204 @@ int FrmMain::hitTest(int x, int y) const
     }
 
     return HTCLIENT;
+}
+
+bool FrmMain::eventFilter(QObject *object, QEvent *event)
+{
+    //
+    // Application wide filter, handles moving and resizing of this window with the mouse
+    //
+
+    switch (event->type()) {
+    case QEvent::MouseButtonPress:
+    case QEvent::MouseButtonDblClick:
+    case QEvent::MouseMove:
+    case QEvent::MouseButtonRelease:
+        break;
+    default:
+        return QMainWindow::eventFilter(object, event);
+    }
+
+    // Only mouse events of the widgets in this window
+    if (!object->isWidgetType() || static_cast<QWidget *>(object)->window() != this) {
+        return QMainWindow::eventFilter(object, event);
+    }
+
+    if (this->handleGeometryMouseEvent(static_cast<QMouseEvent *>(event))) {
+        return true;
+    }
+
+    return QMainWindow::eventFilter(object, event);
+}
+
+bool FrmMain::handleGeometryMouseEvent(QMouseEvent *event)
+{
+    //
+    // Move on the title bar and resize on the edges with Qt geometry changes,
+    // so Qt always repaints the whole layered window
+    // Returns true if the event was consumed
+    //
+
+    switch (event->type()) {
+    case QEvent::MouseButtonPress:
+    case QEvent::MouseButtonDblClick:
+    {
+        if (event->button() != Qt::LeftButton) {
+            return this->geometryDragZone != HTCLIENT;
+        }
+
+        const QPoint pos (this->mapFromGlobal(event->globalPos()));
+        const int zone (this->hitTest(pos.x(), pos.y()));
+        if (zone == HTCLIENT) {
+            return false;
+        }
+
+        if (event->type() == QEvent::MouseButtonPress) {
+            this->geometryDragZone = zone;
+            this->geometryDragActive = false;
+            this->geometryDragStartPos = event->globalPos();
+            this->updateGeometryCursor(zone);
+        }
+
+        event->accept();
+        return true;
+    }
+    case QEvent::MouseMove:
+    {
+        if (this->geometryDragZone == HTCLIENT) {
+            return false;
+        }
+
+        if (!(event->buttons() & Qt::LeftButton)) {
+            // The release got lost
+            this->geometryDragZone = HTCLIENT;
+            this->geometryDragActive = false;
+            return false;
+        }
+
+        if (!this->geometryDragActive) {
+            // A simple click on the title bar must not detach the window from the tray
+            if ((event->globalPos() - this->geometryDragStartPos).manhattanLength() < QApplication::startDragDistance()) {
+                event->accept();
+                return true;
+            }
+
+            // Remove the tray arrow before the first change
+            if (!this->usingCustomGeometry) {
+                this->userChangedGeometry(this->geometry());
+            }
+
+            this->geometryDragStartGeometry = this->geometry();
+            this->geometryDragActive = true;
+        }
+
+        const QRect target (this->draggedGeometry(event->globalPos()));
+        if (target != this->geometry()) {
+            this->setGeometry(target);
+        }
+
+        event->accept();
+        return true;
+    }
+    case QEvent::MouseButtonRelease:
+    {
+        if (this->geometryDragZone == HTCLIENT) {
+            return false;
+        }
+
+        if (event->button() != Qt::LeftButton) {
+            event->accept();
+            return true;
+        }
+
+        const bool changed (this->geometryDragActive && this->geometry() != this->geometryDragStartGeometry);
+
+        this->geometryDragZone = HTCLIENT;
+        this->geometryDragActive = false;
+
+        if (changed) {
+            this->userChangedGeometry(this->geometry());
+        }
+
+        event->accept();
+        return true;
+    }
+    default:
+        break;
+    }
+
+    return false;
+}
+
+QRect FrmMain::draggedGeometry(const QPoint &globalPos) const
+{
+    //
+    // Window geometry for the current mouse position of a move/resize
+    //
+
+    const QPoint delta (globalPos - this->geometryDragStartPos);
+    QRect rect (this->geometryDragStartGeometry);
+
+    if (this->geometryDragZone == HTCAPTION) {
+        rect.translate(delta);
+        return rect;
+    }
+
+    const int zone (this->geometryDragZone);
+    const QSize minSize (this->minimumSize());
+
+    if (zone == HTLEFT || zone == HTTOPLEFT || zone == HTBOTTOMLEFT) {
+        rect.setLeft(qMin(rect.left() + delta.x(), rect.right() + 1 - minSize.width()));
+    }
+
+    if (zone == HTRIGHT || zone == HTTOPRIGHT || zone == HTBOTTOMRIGHT) {
+        rect.setRight(qMax(rect.right() + delta.x(), rect.left() - 1 + minSize.width()));
+    }
+
+    if (zone == HTTOP || zone == HTTOPLEFT || zone == HTTOPRIGHT) {
+        rect.setTop(qMin(rect.top() + delta.y(), rect.bottom() + 1 - minSize.height()));
+    }
+
+    if (zone == HTBOTTOM || zone == HTBOTTOMLEFT || zone == HTBOTTOMRIGHT) {
+        rect.setBottom(qMax(rect.bottom() + delta.y(), rect.top() - 1 + minSize.height()));
+    }
+
+    return rect;
+}
+
+void FrmMain::updateGeometryCursor(int zone)
+{
+    //
+    // Show the matching resize cursor for the hit test code
+    //
+
+    if (zone == this->geometryCursorZone) {
+        return;
+    }
+
+    this->geometryCursorZone = zone;
+
+    switch (zone) {
+    case HTLEFT:
+    case HTRIGHT:
+        this->setCursor(Qt::SizeHorCursor);
+        break;
+    case HTTOP:
+    case HTBOTTOM:
+        this->setCursor(Qt::SizeVerCursor);
+        break;
+    case HTTOPLEFT:
+    case HTBOTTOMRIGHT:
+        this->setCursor(Qt::SizeFDiagCursor);
+        break;
+    case HTTOPRIGHT:
+    case HTBOTTOMLEFT:
+        this->setCursor(Qt::SizeBDiagCursor);
+        break;
+    default:
+        this->unsetCursor();
+        break;
+    }
 }
 
 void FrmMain::screensChanged()
