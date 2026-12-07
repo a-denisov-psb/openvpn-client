@@ -151,6 +151,7 @@ jobs:
           target: desktop
           arch: ${{ env.QT_ARCH }}
           cache: true
+          setup-python: false
 
       - name: Download and verify third-party binaries
         run: |
