@@ -138,6 +138,11 @@ jobs:
           arch: x86
           toolset: ${{ steps.toolset.outputs.toolset }}
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Install Qt
         uses: jurplel/install-qt-action@v4.5.0
         with:
